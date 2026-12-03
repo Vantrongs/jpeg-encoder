@@ -1,5 +1,5 @@
 use crate::EncodingError;
-use crate::encoder::{AlignedBlock, Component};
+use crate::encoder::{Component, QuantizedBlock};
 use crate::huffman::{CodingClass, HuffmanTable};
 use crate::marker::{Marker, SOFType};
 use crate::quantization::QuantizationTable;
@@ -61,13 +61,19 @@ pub enum PixelDensityUnit {
 /// Zig-zag sequence of quantized DCT coefficients
 ///
 /// Figure A.6
-pub static ZIGZAG: [u8; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
+#[inline]
+pub(crate) fn zigzag<T: Copy>(v: &[T; 64]) -> [T; 64] {
+    [
+        v[0], v[1], v[8], v[16], v[9], v[2], v[3], v[10], v[17], v[24], v[32], v[25], v[18], v[11],
+        v[4], v[5], v[12], v[19], v[26], v[33], v[40], v[48], v[41], v[34], v[27], v[20], v[13],
+        v[6], v[7], v[14], v[21], v[28], v[35], v[42], v[49], v[56], v[57], v[50], v[43], v[36],
+        v[29], v[22], v[15], v[23], v[30], v[37], v[44], v[51], v[58], v[59], v[52], v[45], v[38],
+        v[31], v[39], v[46], v[53], v[60], v[61], v[54], v[47], v[55], v[62], v[63],
+    ]
+}
 
 const BUFFER_SIZE: usize = core::mem::size_of::<usize>() * 8;
+const OUTPUT_BUFFER_BYTES: usize = 4096;
 
 /// A no_std alternative for `std::io::Write`
 ///
@@ -79,12 +85,21 @@ pub trait JfifWrite {
     ///
     /// Return an error if the data can't be written
     fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodingError>;
+
+    /// Flush any buffered output when the encoder finishes the image.
+    fn flush_output(&mut self) -> Result<(), EncodingError> {
+        Ok(())
+    }
 }
 
 #[cfg(not(feature = "std"))]
 impl<W: JfifWrite + ?Sized> JfifWrite for &mut W {
     fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodingError> {
         (**self).write_all(buf)
+    }
+
+    fn flush_output(&mut self) -> Result<(), EncodingError> {
+        (**self).flush_output()
     }
 }
 
@@ -103,10 +118,17 @@ impl<W: std::io::Write + ?Sized> JfifWrite for W {
         self.write_all(buf)?;
         Ok(())
     }
+
+    fn flush_output(&mut self) -> Result<(), EncodingError> {
+        self.flush()?;
+        Ok(())
+    }
 }
 
 pub(crate) struct JfifWriter<W: JfifWrite> {
     w: W,
+    bytes: [u8; OUTPUT_BUFFER_BYTES],
+    used: usize,
     bit_buffer: usize,
     free_bits: i8,
 }
@@ -115,6 +137,8 @@ impl<W: JfifWrite> JfifWriter<W> {
     pub fn new(w: W) -> Self {
         JfifWriter {
             w,
+            bytes: [0; OUTPUT_BUFFER_BYTES],
+            used: 0,
             bit_buffer: 0,
             free_bits: BUFFER_SIZE as i8,
         }
@@ -122,17 +146,38 @@ impl<W: JfifWrite> JfifWriter<W> {
 
     #[inline(always)]
     pub fn write(&mut self, buf: &[u8]) -> Result<(), EncodingError> {
-        self.w.write_all(buf)
+        if buf.len() > self.bytes.len() - self.used {
+            self.drain()?;
+            if buf.len() >= self.bytes.len() {
+                return self.w.write_all(buf);
+            }
+        }
+        self.bytes[self.used..self.used + buf.len()].copy_from_slice(buf);
+        self.used += buf.len();
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<(), EncodingError> {
+        self.drain()?;
+        self.w.flush_output()
+    }
+
+    fn drain(&mut self) -> Result<(), EncodingError> {
+        if self.used != 0 {
+            self.w.write_all(&self.bytes[..self.used])?;
+            self.used = 0;
+        }
+        Ok(())
     }
 
     #[inline(always)]
     pub fn write_u8(&mut self, value: u8) -> Result<(), EncodingError> {
-        self.w.write_all(&[value])
+        self.write(&[value])
     }
 
     #[inline(always)]
     pub fn write_u16(&mut self, value: u16) -> Result<(), EncodingError> {
-        self.w.write_all(&value.to_be_bytes())
+        self.write(&value.to_be_bytes())
     }
 
     pub fn finalize_bit_buffer(&mut self) -> Result<(), EncodingError> {
@@ -179,7 +224,7 @@ impl<W: JfifWrite> JfifWriter<W> {
             }
             Ok(())
         } else {
-            self.w.write_all(&self.bit_buffer.to_be_bytes())
+            self.write(&self.bit_buffer.to_be_bytes())
         }
     }
 
@@ -292,23 +337,13 @@ impl<W: JfifWrite> JfifWriter<W> {
 
         self.write_u8(destination)?;
 
-        for &v in ZIGZAG.iter() {
-            self.write_u8(table.get(v as usize))?;
-        }
-
-        Ok(())
+        self.write(&zigzag(&table.values()))
     }
 
     pub fn write_dri(&mut self, restart_interval: u16) -> Result<(), EncodingError> {
         self.write_marker(Marker::DRI)?;
         self.write_u16(4)?;
         self.write_u16(restart_interval)
-    }
-
-    #[inline]
-    pub fn huffman_encode(&mut self, val: u8, table: &HuffmanTable) -> Result<(), EncodingError> {
-        let &(size, code) = table.get_for_value(val);
-        self.write_bits(code as u32, size)
     }
 
     #[inline]
@@ -330,22 +365,23 @@ impl<W: JfifWrite> JfifWriter<W> {
 
     pub fn write_block(
         &mut self,
-        block: &AlignedBlock,
-        prev_dc: i16,
+        block: &QuantizedBlock,
+        prev_dc: &mut i16,
         dc_table: &HuffmanTable,
         ac_table: &HuffmanTable,
     ) -> Result<(), EncodingError> {
-        self.write_dc(block.data[0], prev_dc, dc_table)?;
+        self.write_dc(block.dc(), prev_dc, dc_table)?;
         self.write_ac_block(block, 1, 64, ac_table)
     }
 
     pub fn write_dc(
         &mut self,
         value: i16,
-        prev_dc: i16,
+        prev_dc: &mut i16,
         dc_table: &HuffmanTable,
     ) -> Result<(), EncodingError> {
-        let diff = value - prev_dc;
+        let diff = value - *prev_dc;
+        *prev_dc = value;
         let (size, value) = get_code(diff);
 
         self.huffman_encode_value(size, size, value, dc_table)?;
@@ -355,36 +391,14 @@ impl<W: JfifWrite> JfifWriter<W> {
 
     pub fn write_ac_block(
         &mut self,
-        block: &AlignedBlock,
+        block: &QuantizedBlock,
         start: usize,
         end: usize,
         ac_table: &HuffmanTable,
     ) -> Result<(), EncodingError> {
-        let mut zero_run = 0;
-
-        for &value in &block.data[start..end] {
-            if value == 0 {
-                zero_run += 1;
-            } else {
-                while zero_run > 15 {
-                    self.huffman_encode(0xF0, ac_table)?;
-                    zero_run -= 16;
-                }
-
-                let (size, value) = get_code(value);
-                let symbol = (zero_run << 4) | size;
-
-                self.huffman_encode_value(size, symbol, value, ac_table)?;
-
-                zero_run = 0;
-            }
-        }
-
-        if zero_run > 0 {
-            self.huffman_encode(0x00, ac_table)?;
-        }
-
-        Ok(())
+        block.for_each_ac_symbol(start, end, |symbol, size, bits| {
+            self.huffman_encode_value(size, symbol, bits, ac_table)
+        })
     }
 
     pub fn write_frame_header(

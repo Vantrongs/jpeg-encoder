@@ -1,7 +1,7 @@
 //! # JPEG encoder
 //!
 //! ## Using the encoder
-//! ```no_run
+//! ```
 //! # use jpeg_encoder::EncodingError;
 //! # pub fn main() -> Result<(), EncodingError> {
 //! use jpeg_encoder::{Encoder, ColorType};
@@ -14,8 +14,9 @@
 //!     255,255,255,
 //! ];
 //!
-//! // Create new encoder that writes to a file with maximum quality (100)
-//! let mut encoder = Encoder::new_file("some.jpeg", 100)?;
+//! // Encode into memory at maximum quality.
+//! let mut jpeg = Vec::new();
+//! let encoder = Encoder::new(&mut jpeg, 100);
 //!
 //! // Encode the data with dimension 2x2
 //! encoder.encode(&data, 2, 2, ColorType::Rgb)?;
@@ -23,7 +24,7 @@
 //! # }
 
 #![no_std]
-#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 
 #[cfg(feature = "std")]
 extern crate std;
@@ -31,7 +32,8 @@ extern crate std;
 extern crate alloc;
 extern crate core;
 
-#[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+#[allow(unsafe_code)]
 mod avx2;
 mod encoder;
 mod error;
@@ -49,21 +51,30 @@ pub use quantization::QuantizationTableType;
 pub use writer::{JfifWrite, PixelDensity, PixelDensityUnit};
 
 #[cfg(feature = "benchmark")]
-pub use fdct::fdct;
+pub fn fdct(samples: &mut [i16; 64]) {
+    let mut block = encoder::AlignedBlock::new(*samples);
+    fdct::fdct(&mut block);
+    *samples = block.data;
+}
 
 #[cfg(feature = "benchmark")]
 pub use image_buffer::RgbImage;
 
 #[cfg(all(
     feature = "benchmark",
-    feature = "simd",
+    feature = "std",
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
-pub use avx2::fdct_avx2;
+pub fn fdct_avx2(samples: &mut [i16; 64]) {
+    assert!(std::is_x86_feature_detected!("avx2"));
+    let mut block = encoder::AlignedBlock::new(*samples);
+    avx2::fdct_avx2(&mut block);
+    *samples = block.data;
+}
 
 #[cfg(all(
     feature = "benchmark",
-    feature = "simd",
+    feature = "std",
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
 pub use avx2::RgbImageAVX2;
@@ -165,10 +176,10 @@ mod tests {
         data: Vec<u8>,
         width: u16,
         height: u16,
-        result: &mut Vec<u8>,
+        result: &[u8],
         pixel_format: PixelFormat,
     ) {
-        let (img, info) = decode(&result);
+        let (img, info) = decode(result);
 
         assert_eq!(info.pixel_format, pixel_format);
         assert_eq!(info.width, width);
@@ -197,7 +208,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Luma)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::L8);
+        check_result(data, width, height, &result, PixelFormat::L8);
     }
 
     #[test]
@@ -210,7 +221,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -223,7 +234,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -238,7 +249,7 @@ mod tests {
 
         let (data, width, height) = create_test_img_rgb();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -260,7 +271,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -274,7 +285,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -289,7 +300,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -305,7 +316,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -319,7 +330,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -333,7 +344,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -347,7 +358,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -361,7 +372,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -377,7 +388,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -393,7 +404,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -410,7 +421,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Rgb)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -423,7 +434,7 @@ mod tests {
             .encode(&data, width, height, ColorType::Cmyk)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::CMYK32);
+        check_result(data, width, height, &result, PixelFormat::CMYK32);
     }
 
     #[test]
@@ -436,7 +447,7 @@ mod tests {
             .encode(&data, width, height, ColorType::CmykAsYcck)
             .unwrap();
 
-        check_result(data, width, height, &mut result, PixelFormat::CMYK32);
+        check_result(data, width, height, &result, PixelFormat::CMYK32);
     }
 
     #[test]
@@ -460,7 +471,7 @@ mod tests {
                 .any(|w| w == DRI_DATA)
         );
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -485,7 +496,7 @@ mod tests {
                 .any(|w| w == DRI_DATA)
         );
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -510,7 +521,7 @@ mod tests {
                 .any(|w| w == DRI_DATA)
         );
 
-        check_result(data, width, height, &mut result, PixelFormat::RGB24);
+        check_result(data, width, height, &result, PixelFormat::RGB24);
     }
 
     #[test]
@@ -582,6 +593,6 @@ mod tests {
 
         encoder.encode(&data, 1, 1, ColorType::Rgb).unwrap();
 
-        check_result(data, 1, 1, &mut result, PixelFormat::RGB24);
+        check_result(data, 1, 1, &result, PixelFormat::RGB24);
     }
 }

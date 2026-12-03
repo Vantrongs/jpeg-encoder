@@ -275,11 +275,20 @@ mod tests {
 
     #[test]
     pub fn test_fdct_libjpeg() {
-        let mut i1 = AlignedBlock::new(INPUT1.clone());
+        #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+        if std::is_x86_feature_detected!("avx2") {
+            for (input, expected) in [(INPUT1, OUTPUT1), (INPUT2, OUTPUT2)] {
+                let mut block = AlignedBlock::new(input);
+                crate::avx2::fdct_avx2(&mut block);
+                assert_eq!(block.data, expected);
+            }
+        }
+
+        let mut i1 = AlignedBlock::new(INPUT1);
         fdct(&mut i1);
         assert_eq!(i1.data, OUTPUT1);
 
-        let mut i2 = AlignedBlock::new(INPUT2.clone());
+        let mut i2 = AlignedBlock::new(INPUT2);
         fdct(&mut i2);
         assert_eq!(i2.data, OUTPUT2);
     }

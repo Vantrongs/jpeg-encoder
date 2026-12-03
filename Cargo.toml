@@ -22,6 +22,7 @@ benchmark = []
 [dependencies]
 
 [dev-dependencies]
+sha2 = "0.10"
 jpeg-decoder = { version = "0.3", default-features = false }
 
 [profile.dev]

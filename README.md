@@ -12,9 +12,9 @@ A JPEG encoder written in Rust featuring:
 - 1, 3 and 4 component colorspaces
 - Restart interval
 - Custom quantization tables
-- AVX2 based optimizations (Optional)
+- Runtime-detected AVX2 acceleration on x86 and x86_64 with `std`
 - Support for no_std + alloc
-- No `unsafe` by default (Enabling the `simd` feature adds unsafe code)
+- Unsafe code confined to the AVX2 implementation
 
 ## Example
 ```rust
@@ -37,7 +37,7 @@ encoder.encode(&data, 2, 2, ColorType::Rgb)?;
 
 ## Crate features
 - `std` (default): Enables functionality dependent on the std lib
-- `simd`: Enables SIMD optimizations (implies `std` and only AVX2 as for now)
+- `simd`: Compatibility alias for `std`
 
 ## Minimum Supported Version of Rust (MSRV)
 

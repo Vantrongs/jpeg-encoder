@@ -11,18 +11,18 @@
 use core::arch::x86::{
     __m256i, _mm256_add_epi16, _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16,
     _mm256_packs_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16,
-    _mm256_set_epi32, _mm256_sign_epi16, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srai_epi32,
-    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_set_epi32, _mm256_set1_epi16, _mm256_sign_epi16, _mm256_slli_epi16, _mm256_srai_epi16,
+    _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi16,
+    _mm256_unpackhi_epi32, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
 };
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
     __m256i, _mm256_add_epi16, _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16,
     _mm256_packs_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_epi16,
-    _mm256_set_epi32, _mm256_sign_epi16, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srai_epi32,
-    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_set_epi32, _mm256_set1_epi16, _mm256_sign_epi16, _mm256_slli_epi16, _mm256_srai_epi16,
+    _mm256_srai_epi32, _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi16,
+    _mm256_unpackhi_epi32, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
 };
 
 use crate::encoder::AlignedBlock;
@@ -196,16 +196,7 @@ fn fdct_avx2_internal(data: &mut AlignedBlock) {
     #[allow(non_snake_case)]
     #[inline]
     fn PW_DESCALE_P2X() -> __m256i {
-        _mm256_set_epi32(
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-            1 << (PASS1_BITS - 1),
-        )
+        _mm256_set1_epi16(1 << (PASS1_BITS - 1))
     }
 
     // In-place 8x8x16-bit matrix transpose using AVX2 instructions
@@ -485,4 +476,69 @@ fn avx_store(input: __m256i, output: &mut [i16]) {
     assert!(core::mem::size_of::<[i16; 16]>() == core::mem::size_of::<__m256i>());
     // SAFETY: we've checked sizes above. The load is unaligned, so no alignment requirements.
     unsafe { _mm256_storeu_si256(output.as_mut_ptr() as *mut __m256i, input) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fdct::fdct;
+
+    #[test]
+    fn matches_scalar_for_centered_samples() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        let compare = |samples| {
+            let mut scalar = AlignedBlock::new(samples);
+            let mut vector = scalar;
+            fdct(&mut scalar);
+            fdct_avx2(&mut vector);
+            assert_eq!(vector.data, scalar.data, "input {samples:?}");
+        };
+        for v in -128..=127 {
+            compare([v; 64]);
+        }
+        for i in 0..64 {
+            for (background, impulse) in [(-128, 127), (127, -128), (0, 1)] {
+                let mut samples = [background; 64];
+                samples[i] = impulse;
+                compare(samples);
+            }
+        }
+        for pattern in 0u16..256 {
+            compare(core::array::from_fn(|i| {
+                if pattern >> (i % 8) & 1 == 0 {
+                    -128
+                } else {
+                    127
+                }
+            }));
+            compare(core::array::from_fn(|i| {
+                if pattern >> (i / 8) & 1 == 0 {
+                    -128
+                } else {
+                    127
+                }
+            }));
+        }
+        compare(core::array::from_fn(|i| {
+            if (i / 8 + i % 8) % 2 == 0 { -128 } else { 127 }
+        }));
+        let mut state = 0x1234_5678u32;
+        for i in 0..16384 {
+            compare(core::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                if i < 8192 {
+                    i16::from(state as u8) - 128
+                } else if state & 1 == 0 {
+                    -128
+                } else {
+                    127
+                }
+            }));
+        }
+    }
 }

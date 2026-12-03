@@ -3,7 +3,7 @@ use crate::huffman::{CodingClass, HuffmanTable};
 use crate::image_buffer::*;
 use crate::marker::Marker;
 use crate::quantization::{QuantizationTable, QuantizationTableType};
-use crate::writer::{JfifWrite, JfifWriter, ZIGZAG};
+use crate::writer::{JfifWrite, JfifWriter, zigzag};
 use crate::{EncodingError, PixelDensity};
 
 use alloc::vec;
@@ -484,7 +484,7 @@ impl<W: JfifWrite> Encoder<W> {
             });
         }
 
-        #[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
         {
             if std::is_x86_feature_detected!("avx2") {
                 use crate::avx2::*;
@@ -535,7 +535,7 @@ impl<W: JfifWrite> Encoder<W> {
 
     /// Encode an image
     pub fn encode_image<I: ImageBuffer>(self, image: I) -> Result<(), EncodingError> {
-        #[cfg(all(feature = "simd", any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
         {
             if std::is_x86_feature_detected!("avx2") {
                 use crate::avx2::*;
@@ -593,8 +593,7 @@ impl<W: JfifWrite> Encoder<W> {
         }
 
         self.writer.write_marker(Marker::EOI)?;
-
-        Ok(())
+        self.writer.finish()
     }
 
     fn init_components(&mut self, color: JpegColorType) {
@@ -798,7 +797,7 @@ impl<W: JfifWrite> Encoder<W> {
                         for h_offset in 0..component.horizontal_sampling_factor as usize {
                             let bx = block_x * 8 * max_h_sampling + (h_offset * 8);
                             let by = v_offset * 8;
-                            let mut block = if average {
+                            let block = if average {
                                 get_block_averaged(
                                     &row[i],
                                     bx,
@@ -811,24 +810,17 @@ impl<W: JfifWrite> Encoder<W> {
                                 get_block(&row[i], bx, by, h_stride, v_stride, buffer_width)
                             };
 
-                            OP::fdct(&mut block);
-
-                            let mut q_block = AlignedBlock::default();
-
-                            OP::quantize_block(
-                                &block,
-                                &mut q_block,
+                            let q_block = OP::encode_block(
+                                block,
                                 &q_tables[component.quantization_table as usize],
                             );
 
                             self.writer.write_block(
                                 &q_block,
-                                prev_dc[i],
+                                &mut prev_dc[i],
                                 &self.huffman_tables[component.dc_huffman_table as usize].0,
                                 &self.huffman_tables[component.ac_huffman_table as usize].1,
                             )?;
-
-                            prev_dc[i] = q_block.data[0];
                         }
                     }
                 }
@@ -883,12 +875,10 @@ impl<W: JfifWrite> Encoder<W> {
 
                 self.writer.write_block(
                     block,
-                    prev_dc,
+                    &mut prev_dc,
                     &self.huffman_tables[component.dc_huffman_table as usize].0,
                     &self.huffman_tables[component.ac_huffman_table as usize].1,
                 )?;
-
-                prev_dc = block.data[0];
 
                 if restart_interval > 0 {
                     if restarts_to_go == 0 {
@@ -944,12 +934,10 @@ impl<W: JfifWrite> Encoder<W> {
                 }
 
                 self.writer.write_dc(
-                    block.data[0],
-                    prev_dc,
+                    block.dc(),
+                    &mut prev_dc,
                     &self.huffman_tables[component.dc_huffman_table as usize].0,
                 )?;
-
-                prev_dc = block.data[0];
 
                 if restart_interval > 0 {
                     if restarts_to_go == 0 {
@@ -967,16 +955,8 @@ impl<W: JfifWrite> Encoder<W> {
         // Phase 2: AC scans
         let scans = scans as usize - 1;
 
-        let values_per_scan = 64 / scans;
-
         for scan in 0..scans {
-            let start = (scan * values_per_scan).max(1);
-            let end = if scan == scans - 1 {
-                // ensure last scan is always transfers the remaining coefficients
-                64
-            } else {
-                (scan + 1) * values_per_scan
-            };
+            let (start, end) = spectral_range(scan, scans);
 
             for (i, component) in self.components.iter().enumerate() {
                 let restart_interval = self.restart_interval.unwrap_or(0);
@@ -1021,7 +1001,7 @@ impl<W: JfifWrite> Encoder<W> {
         &mut self,
         image: &I,
         q_tables: &[QuantizationTable; 2],
-    ) -> [Vec<AlignedBlock>; 4] {
+    ) -> [Vec<QuantizedBlock>; 4] {
         let width = image.width();
         let height = image.height();
 
@@ -1058,7 +1038,7 @@ impl<W: JfifWrite> Encoder<W> {
         debug_assert!(num_cols > 0);
         debug_assert!(num_rows > 0);
 
-        let mut blocks: [Vec<_>; 4] = self.init_block_buffers(buffer_size / 64);
+        let mut blocks: [Vec<_>; 4] = Default::default();
 
         for (i, component) in self.components.iter().enumerate() {
             let h_scale = max_h_sampling / component.horizontal_sampling_factor as usize;
@@ -1067,6 +1047,7 @@ impl<W: JfifWrite> Encoder<W> {
             let cols = num_cols.div_ceil(h_scale);
             let rows = num_rows.div_ceil(v_scale);
 
+            blocks[i].reserve_exact(cols * rows);
             debug_assert!(cols > 0);
             debug_assert!(rows > 0);
 
@@ -1077,21 +1058,14 @@ impl<W: JfifWrite> Encoder<W> {
                 for block_x in 0..cols {
                     let bx = block_x * 8 * h_scale;
                     let by = block_y * 8 * v_scale;
-                    let mut block = if average {
+                    let block = if average {
                         get_block_averaged(&row[i], bx, by, h_scale, v_scale, buffer_width)
                     } else {
                         get_block(&row[i], bx, by, h_scale, v_scale, buffer_width)
                     };
 
-                    OP::fdct(&mut block);
-
-                    let mut q_block = AlignedBlock::default();
-
-                    OP::quantize_block(
-                        &block,
-                        &mut q_block,
-                        &q_tables[component.quantization_table as usize],
-                    );
+                    let q_block =
+                        OP::encode_block(block, &q_tables[component.quantization_table as usize]);
 
                     blocks[i].push(q_block);
                 }
@@ -1100,37 +1074,8 @@ impl<W: JfifWrite> Encoder<W> {
         blocks
     }
 
-    fn init_block_buffers(&mut self, buffer_size: usize) -> [Vec<AlignedBlock>; 4] {
-        // To simplify the code and to give the compiler more infos to optimize stuff we always initialize 4 components
-        // Resource overhead should be minimal because an empty Vec doesn't allocate
-
-        match self.components.len() {
-            1 => [
-                Vec::with_capacity(buffer_size),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ],
-            3 => [
-                Vec::with_capacity(buffer_size),
-                Vec::with_capacity(buffer_size),
-                Vec::with_capacity(buffer_size),
-                Vec::new(),
-            ],
-            4 => [
-                Vec::with_capacity(buffer_size),
-                Vec::with_capacity(buffer_size),
-                Vec::with_capacity(buffer_size),
-                Vec::with_capacity(buffer_size),
-            ],
-            len => unreachable!("Unsupported component length: {}", len),
-        }
-    }
-
     // Create new huffman tables optimized for this image
-    fn optimize_huffman_table(&mut self, blocks: &[Vec<AlignedBlock>; 4]) {
-        // TODO: Find out if it's possible to reuse some code from the writer
-
+    fn optimize_huffman_table(&mut self, blocks: &[Vec<QuantizedBlock>; 4]) {
         let max_tables = self.components.len().min(2) as u8;
 
         for table in 0..max_tables {
@@ -1151,7 +1096,7 @@ impl<W: JfifWrite> Encoder<W> {
                     debug_assert!(!blocks[i].is_empty());
 
                     for block in &blocks[i] {
-                        let value = block.data[0];
+                        let value = block.dc();
                         let diff = value - prev_dc;
                         let num_bits = get_num_bits(diff);
 
@@ -1164,71 +1109,16 @@ impl<W: JfifWrite> Encoder<W> {
                 if component.ac_huffman_table == table {
                     had_ac = true;
 
-                    if let Some(scans) = self.progressive_scans {
-                        let scans = scans as usize - 1;
-
-                        let values_per_scan = 64 / scans;
-
-                        for scan in 0..scans {
-                            let start = (scan * values_per_scan).max(1);
-                            let end = if scan == scans - 1 {
-                                // Due to rounding we might need to transfer more than values_per_scan values in the last scan
-                                64
-                            } else {
-                                (scan + 1) * values_per_scan
-                            };
-
-                            debug_assert!(!blocks[i].is_empty());
-
-                            for block in &blocks[i] {
-                                let mut zero_run = 0;
-
-                                for &value in &block.data[start..end] {
-                                    if value == 0 {
-                                        zero_run += 1;
-                                    } else {
-                                        while zero_run > 15 {
-                                            ac_freq[0xF0] += 1;
-                                            zero_run -= 16;
-                                        }
-                                        let num_bits = get_num_bits(value);
-                                        let symbol = (zero_run << 4) | num_bits;
-
-                                        ac_freq[symbol as usize] += 1;
-
-                                        zero_run = 0;
-                                    }
-                                }
-
-                                if zero_run > 0 {
-                                    ac_freq[0] += 1;
-                                }
-                            }
-                        }
-                    } else {
+                    let scans = usize::from(self.progressive_scans.unwrap_or(2) - 1);
+                    for scan in 0..scans {
+                        let (start, end) = spectral_range(scan, scans);
                         for block in &blocks[i] {
-                            let mut zero_run = 0;
-
-                            for &value in &block.data[1..] {
-                                if value == 0 {
-                                    zero_run += 1;
-                                } else {
-                                    while zero_run > 15 {
-                                        ac_freq[0xF0] += 1;
-                                        zero_run -= 16;
-                                    }
-                                    let num_bits = get_num_bits(value);
-                                    let symbol = (zero_run << 4) | num_bits;
-
+                            block
+                                .for_each_ac_symbol(start, end, |symbol, _, _| {
                                     ac_freq[symbol as usize] += 1;
-
-                                    zero_run = 0;
-                                }
-                            }
-
-                            if zero_run > 0 {
-                                ac_freq[0] += 1;
-                            }
+                                    Ok::<(), core::convert::Infallible>(())
+                                })
+                                .unwrap();
                         }
                     }
                 }
@@ -1264,6 +1154,17 @@ impl Encoder<BufWriter<File>> {
     }
 }
 
+fn spectral_range(scan: usize, scans: usize) -> (usize, usize) {
+    let width = 64 / scans;
+    let start = (scan * width).max(1);
+    let end = if scan + 1 == scans {
+        64
+    } else {
+        (scan + 1) * width
+    };
+    (start, end)
+}
+
 fn get_block(
     data: &[u8],
     start_x: usize,
@@ -1273,6 +1174,17 @@ fn get_block(
     width: usize,
 ) -> AlignedBlock {
     let mut block = [0i16; 64];
+
+    if col_stride == 1 {
+        for (y, row) in block.chunks_exact_mut(8).enumerate() {
+            let offset = (start_y + y * row_stride) * width + start_x;
+            let source = &data[offset..offset + 8];
+            for x in 0..8 {
+                row[x] = i16::from(source[x]) - 128;
+            }
+        }
+        return AlignedBlock::new(block);
+    }
 
     for y in 0..8 {
         for x in 0..8 {
@@ -1335,18 +1247,74 @@ fn get_num_bits(mut value: i16) -> u8 {
     num_bits
 }
 
-pub(crate) trait Operations {
-    #[inline(always)]
-    fn fdct(data: &mut AlignedBlock) {
-        fdct(data);
+pub(crate) enum QuantizedBlock {
+    Dc(i16),
+    Coefficients([i16; 64]),
+}
+
+impl QuantizedBlock {
+    #[inline]
+    pub fn dc(&self) -> i16 {
+        match self {
+            Self::Dc(dc) => *dc,
+            Self::Coefficients(data) => data[0],
+        }
     }
 
-    #[inline(always)]
-    fn quantize_block(block: &AlignedBlock, q_block: &mut AlignedBlock, table: &QuantizationTable) {
-        for i in 0..64 {
-            let z = ZIGZAG[i] as usize & 0x3f;
-            q_block.data[i] = table.quantize(block.data[z], z);
+    #[inline]
+    pub fn for_each_ac_symbol<E>(
+        &self,
+        start: usize,
+        end: usize,
+        mut emit: impl FnMut(u8, u8, u16) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Self::Coefficients(data) = self else {
+            return if start < end { emit(0, 0, 0) } else { Ok(()) };
+        };
+        let mut coded_end = end;
+        const GROUP: usize = 8;
+        while coded_end - start >= GROUP && data[coded_end - GROUP..coded_end] == [0; GROUP] {
+            coded_end -= GROUP;
         }
+        let mut zeros = 0u8;
+        for &value in &data[start..coded_end] {
+            if value == 0 {
+                zeros += 1;
+            } else {
+                while zeros >= 16 {
+                    emit(0xf0, 0, 0)?;
+                    zeros -= 16;
+                }
+                let (size, bits) = crate::writer::get_code(value);
+                emit((zeros << 4) | size, size, bits)?;
+                zeros = 0;
+            }
+        }
+        if zeros != 0 || coded_end < end {
+            emit(0, 0, 0)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) trait Operations {
+    #[inline]
+    fn encode_block(mut block: AlignedBlock, table: &QuantizationTable) -> QuantizedBlock {
+        let sample = block.data[0];
+        if block.data == [sample; 64] {
+            // The scaled FDCT of a constant block is its sum, with zero AC coefficients.
+            return QuantizedBlock::Dc(table.quantize(64 * sample, 0));
+        }
+
+        Self::transform(&mut block, table)
+    }
+
+    #[inline]
+    fn transform(block: &mut AlignedBlock, table: &QuantizationTable) -> QuantizedBlock {
+        fdct(block);
+        let quantized = core::array::from_fn(|i| table.quantize(block.data[i], i));
+        let data = zigzag(&quantized);
+        QuantizedBlock::Coefficients(data)
     }
 }
 

@@ -141,6 +141,9 @@ macro_rules! ycbcr_image_avx2 {
 
             #[inline(always)]
             fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+                // Benchmark callers can construct the buffer outside the encoder's dispatch.
+                #[cfg(feature = "benchmark")]
+                assert!(std::is_x86_feature_detected!("avx2"));
                 unsafe {
                     self.fill_buffers_avx2(y, buffers);
                 }
@@ -189,7 +192,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "simd")]
     fn avx_matches_scalar_rgb() {
         // Do not run AVX2 test on machines without it
         if !std::is_x86_feature_detected!("avx2") {
@@ -222,8 +224,8 @@ mod tests {
             avx_input.fill_buffers_avx2(0, &mut buffers);
         }
 
-        for i in 0..3 {
-            assert_eq!(buffers[i].len(), input.len() / 3);
+        for channel in &buffers[..3] {
+            assert_eq!(channel.len(), input.len() / 3);
         }
 
         for (i, pixel) in scalar_result.iter().copied().enumerate() {

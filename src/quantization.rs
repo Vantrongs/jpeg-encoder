@@ -208,8 +208,8 @@ fn compute_reciprocal(divisor: u32) -> (i32, i32) {
 
 pub struct QuantizationTable {
     table: [NonZeroU16; 64],
-    reciprocals: [i32; 64],
-    corrections: [i32; 64],
+    pub(crate) reciprocals: [u16; 64],
+    pub(crate) corrections: [u16; 64],
 }
 
 impl QuantizationTable {
@@ -230,14 +230,15 @@ impl QuantizationTable {
             }
         };
 
-        let mut reciprocals = [0i32; 64];
-        let mut corrections = [0i32; 64];
+        let mut reciprocals = [0u16; 64];
+        let mut corrections = [0u16; 64];
 
         for i in 0..64 {
             let (reciprocal, correction) = compute_reciprocal(table[i].get() as u32);
 
-            reciprocals[i] = reciprocal;
-            corrections[i] = correction;
+            // Keep the 15-bit rounding rule but align the product with the high 16 bits.
+            reciprocals[i] = (2 * reciprocal) as u16;
+            corrections[i] = correction as u16;
         }
 
         QuantizationTable {
@@ -283,21 +284,21 @@ impl QuantizationTable {
     }
 
     #[inline]
-    pub fn get(&self, index: usize) -> u8 {
-        (self.table[index].get() >> 3) as u8
+    pub fn values(&self) -> [u8; 64] {
+        self.table.map(|v| (v.get() >> 3) as u8)
     }
 
     #[inline]
     pub fn quantize(&self, in_value: i16, index: usize) -> i16 {
         let value = in_value as i32;
 
-        let reciprocal = self.reciprocals[index];
-        let corrections = self.corrections[index];
+        let reciprocal = i32::from(self.reciprocals[index]);
+        let corrections = i32::from(self.corrections[index]);
 
         let abs_value = value.abs();
 
         let mut product = (abs_value + corrections) * reciprocal;
-        product >>= SHIFT;
+        product >>= SHIFT + 1;
 
         if value != abs_value {
             product *= -1;
