@@ -1,4 +1,4 @@
-use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, SamplingFactor};
+use jpeg_encoder::{Encoder, EncodingError, ImageBuffer, JfifWrite, JpegColorType, SamplingFactor};
 use sha2::{Digest, Sha256};
 
 struct Stripes;
@@ -34,15 +34,25 @@ impl ImageBuffer for Stripes {
     }
 }
 
+fn encode_stripes(
+    w: impl JfifWrite,
+    progressive: bool,
+    optimized: bool,
+) -> Result<(), EncodingError> {
+    let mut encoder = Encoder::new(w, 100);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.set_progressive(progressive);
+    encoder.set_optimized_huffman_tables(optimized);
+    encoder.set_restart_interval(7);
+    encoder.encode_image(Stripes)
+}
+
+const BASELINE_SHA256: &str = "d2ee903e60e8f4f6fcbe99b6f4ab30f52da231149d3806698e9ab49ef8d364b4";
+
 #[test]
 fn matches_scalar_071_streams() {
     for (progressive, optimized, expected_len, expected_hash) in [
-        (
-            false,
-            false,
-            630,
-            "d2ee903e60e8f4f6fcbe99b6f4ab30f52da231149d3806698e9ab49ef8d364b4",
-        ),
+        (false, false, 630, BASELINE_SHA256),
         (
             false,
             true,
@@ -63,12 +73,7 @@ fn matches_scalar_071_streams() {
         ),
     ] {
         let mut bytes = Vec::new();
-        let mut encoder = Encoder::new(&mut bytes, 100);
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-        encoder.set_progressive(progressive);
-        encoder.set_optimized_huffman_tables(optimized);
-        encoder.set_restart_interval(7);
-        encoder.encode_image(Stripes).unwrap();
+        encode_stripes(&mut bytes, progressive, optimized).unwrap();
         let hash = format!("{:x}", Sha256::digest(&bytes));
         assert_eq!((bytes.len(), hash.as_str()), (expected_len, expected_hash));
     }
@@ -114,4 +119,96 @@ fn failed_writes_preserve_the_accepted_prefix() {
         assert!(matches!(error, jpeg_encoder::EncodingError::IoError(_)));
         assert_eq!(bytes, expected[..capacity]);
     }
+}
+
+#[cfg(feature = "std")]
+mod scripted_io {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io::{self, ErrorKind, Write};
+
+    #[derive(Default)]
+    struct Sink {
+        bytes: Vec<u8>,
+        writes: VecDeque<Result<usize, ErrorKind>>,
+        flush_error: Option<io::Error>,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self
+                .writes
+                .pop_front()
+                .unwrap_or(Ok(buf.len()))?
+                .min(buf.len());
+            self.bytes.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_error.take().map_or(Ok(()), Err)
+        }
+    }
+
+    #[test]
+    fn short_writes_retry_interrupted_and_preserve_other_errors() {
+        let steps = [Ok(3), Err(ErrorKind::Interrupted), Ok(5)];
+        let mut sink = Sink {
+            writes: steps.into(),
+            ..Sink::default()
+        };
+        encode_stripes(&mut sink, false, false).unwrap();
+        assert_eq!(sink.bytes.len(), 630);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&sink.bytes)),
+            BASELINE_SHA256
+        );
+
+        let mut failing = Sink {
+            writes: steps.into(),
+            ..Sink::default()
+        };
+        failing.writes.push_back(Err(ErrorKind::BrokenPipe));
+        let error = encode_stripes(&mut failing, false, false).unwrap_err();
+        assert!(matches!(error, EncodingError::IoError(e) if e.kind() == ErrorKind::BrokenPipe));
+        assert_eq!(failing.bytes, sink.bytes[..8]);
+    }
+
+    #[test]
+    fn final_flush_error_reaches_caller_after_eoi() {
+        let mut sink = Sink {
+            flush_error: Some(io::Error::new(ErrorKind::PermissionDenied, "final flush")),
+            ..Sink::default()
+        };
+        let error = encode_stripes(&mut sink, false, false).unwrap_err();
+        assert!(
+            matches!(error, EncodingError::IoError(e) if e.kind() == ErrorKind::PermissionDenied && e.to_string() == "final flush")
+        );
+        assert!(sink.bytes.ends_with(&[0xff, 0xd9]));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&sink.bytes)),
+            BASELINE_SHA256
+        );
+    }
+}
+
+#[cfg(not(feature = "std"))]
+#[test]
+fn borrowed_jfif_writer_forwards_flush_error() {
+    struct Sink(Vec<u8>);
+    impl JfifWrite for Sink {
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodingError> {
+            self.0.extend_from_slice(buf);
+            Ok(())
+        }
+
+        fn flush_output(&mut self) -> Result<(), EncodingError> {
+            Err(EncodingError::Write("custom flush failed".into()))
+        }
+    }
+
+    let mut sink = Sink(Vec::new());
+    let error = encode_stripes(&mut sink, false, false).unwrap_err();
+    assert!(matches!(error, EncodingError::Write(message) if message == "custom flush failed"));
+    assert!(sink.0.ends_with(&[0xff, 0xd9]));
 }
